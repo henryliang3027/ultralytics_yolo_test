@@ -1,8 +1,8 @@
 """Detection only: run the integrate pipeline's YOLO26 person detector on camera videos and save the boxes.
 
 No Re-ID, gallery or Cupola. The detector and its settings (weights, imgsz, conf, device, half) come from
-integrate/config.yaml, the same as main.py. With --use_tracker each camera also gets its own TrackTrack tracker
-(settings from the tracker section of the same config, as in main.py) and boxes are labelled with the track id. Every frame is processed (none dropped), so the output video has the same
+integrate/config.yaml, the same as main.py. With --use_tracker each camera also gets its own tracker
+(tracker.tracker_type of the same config, as in main.py; --tracker overrides it) and boxes are labelled with the track id. Every frame is processed (none dropped), so the output video has the same
 length and fps as the input.
 
     python detect.py --source ../../videos/a.mp4 ../../videos/b.mp4 --output ../../results/detection
@@ -10,6 +10,8 @@ length and fps as the input.
     python detect.py --source a.mp4 b.mp4 --output out_dir --show   # also show a window per camera (q quits)
     python detect.py --source a.mp4 --output out_dir --use_tracker  # add TrackTrack ids (no Re-ID model)
     python detect.py --source a.mp4 --output out_dir --show --step  # space = next frame, q = quit
+    python detect.py --source a.mp4 --output out_dir --use_tracker --save_mot  # + out_dir/a_track.txt for eval_idf1.py
+    python detect.py --source a.mp4 --output b.mp4 --use_tracker --tracker bytetrack --weights ../yolo26m.pt
 """
 
 from __future__ import annotations
@@ -49,7 +51,16 @@ def parse_args():
     )
     p.add_argument("--show", action="store_true", help="show a window per camera while processing")
     p.add_argument("--step", action="store_true", help="with --show: wait for a key each frame (space = next, q = quit)")
-    p.add_argument("--use_tracker", action="store_true", help="track persons with TrackTrack (config tracker section)")
+    p.add_argument("--use_tracker", action="store_true", help="track persons (config tracker section)")
+    p.add_argument("--tracker", choices=["tracktrack", "bytetrack"],
+                   help="with --use_tracker: override tracker.tracker_type of the config (both use its tracker section)")
+    p.add_argument(
+        "--save_mot",
+        action="store_true",
+        help="with --use_tracker: also write <output>_track.txt per camera, MOTChallenge lines "
+        "(frame from 1, track id, detection box) for groundtruth/eval_idf1.py",
+    )
+    p.add_argument("--weights", help="override detector.weights (path relative to the current folder)")
     p.add_argument("--conf", type=float, help="override detector.conf")
     p.add_argument("--imgsz", type=int, help="override detector.imgsz")
     return p.parse_args()
@@ -94,6 +105,8 @@ def draw(img: np.ndarray, dets: Detections, status: str, tracks: np.ndarray | No
 def main():
     args = parse_args()
     cfg = load_config(args.config)
+    if args.weights is not None:
+        cfg.detector.weights = str(Path(args.weights).expanduser().resolve())
     if args.conf is not None:
         cfg.detector.conf = args.conf
     if args.imgsz is not None:
@@ -120,9 +133,18 @@ def main():
           f"device={cfg.detector.device} half={cfg.detector.half}")
     detector = PersonDetector(cfg.detector)
     detector.warmup(batch=len(sources))
+    if args.tracker:
+        cfg.tracker.tracker_type = args.tracker
     trackers = [PersonTracker(cfg.tracker) for _ in sources] if args.use_tracker else None
+    if args.save_mot and not trackers:
+        sys.exit("--save_mot needs --use_tracker")
+    mot_files = None
+    if args.save_mot:
+        for o in outs:
+            o.parent.mkdir(parents=True, exist_ok=True)
+        mot_files = [open(o.with_name(o.stem.removesuffix("_detection") + "_track.txt"), "w") for o in outs]
     if trackers:
-        print(f"[detect] TrackTrack {cfg.tracker}")
+        print(f"[detect] {cfg.tracker}")
 
     writers: list[VideoRecorder | None] = [None] * len(sources)
     frame_idx = [0] * len(sources)
@@ -159,8 +181,13 @@ def main():
                 tracks = None
                 if trackers:
                     t = time.perf_counter()
-                    trackers[i].update(dets, frame)  # before draw: TrackTrack reads the clean frame
+                    ids = trackers[i].update(dets, frame)  # before draw: TrackTrack reads the clean frame
                     tracks = trackers[i].last_tracks
+                    if mot_files:  # same as groundtruth/predict_mot.py: the tracked detection's own box
+                        for (x1, y1, x2, y2), c, tid in zip(dets.xyxy, dets.conf, ids):
+                            if tid >= 0:
+                                mot_files[i].write(f"{frame_idx[i] + 1},{tid},{x1:.2f},{y1:.2f},{x2 - x1:.2f},"
+                                                   f"{y2 - y1:.2f},{c:.3f},-1,-1,-1\n")
                     status += f"  tracks {len(tracks)}  track {(time.perf_counter() - t) * 1000:.0f} ms"
                 vis = draw(frame, dets, status, tracks)
                 if writers[i] is None:
@@ -192,6 +219,9 @@ def main():
         for w in writers:
             if w is not None:
                 w.close()
+        for f in mot_files or []:
+            f.close()
+            print(f"[detect] MOT track file -> {f.name}")
         if args.show:
             cv2.destroyAllWindows()
 

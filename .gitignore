@@ -6,3 +6,4 @@ results/*
 cut/output/*
 datasets/*
 yolo26[mlx].pt
+groundtruth/51_20*

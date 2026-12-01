@@ -1,7 +1,7 @@
 """Shared-gallery simulation GUI: play two cameras' videos, send a track-update batch to the shared gallery service at
 every tick, and show the (camera_id, person_id) -> global_person_id mapping it keeps in PostgreSQL.
 
-    left top    : camera 1 video (boxes labelled  P<person_id> > G<global_person_id>)
+    left top    : camera 1 video (boxes labelled G<global_person_id>, ? until the service assigns one)
     left bottom : camera 2 video
     right       : the shared gallery's mapping table + the latest assignments
 
@@ -11,11 +11,14 @@ Sources of the batches:
   --source pipeline  run the real pipeline (YOLO -> TrackTrack -> Re-ID -> separate per-camera galleries) on the
                      videos and build each batch on the fly, exactly as record.py does: the
                      integration test. --dump writes what was sent, to compare with the exported file.
+                     --id-type both sends what main.py --gallery shared sends to the reid-heatmap service
+                     (track_id + person_id per record, keyed by (camera_id, track_id)).
 
     python service.py &                                   # first: docker compose up -d
     python simulate.py                                    # jsonl replay, real time
     python simulate.py --source pipeline --dump sent.jsonl
     python simulate.py --no-show --speed 0 --save ../results/shared_gallery_sim/replay.mp4   # headless, fast
+    python simulate.py --source pipeline --id-type both --no-show --speed 0 --save out.mp4  # reid-heatmap service
 Keys: q quit, space pause.
 """
 
@@ -63,6 +66,17 @@ def gcolor(g: int | None) -> tuple:
 
 def text(img, s, x, y, scale=0.55, col=WHITE, thick=1):
     cv2.putText(img, s, (x, y), FONT, scale, col, thick, cv2.LINE_AA)
+
+
+def unit_key(r: dict):
+    """What the service keys a record / mapping row by: track_id when present, else person_id."""
+    return r["track_id"] if "track_id" in r else r["person_id"]
+
+
+def unit_label(r: dict) -> str:
+    if "track_id" not in r:
+        return f"P{r['person_id']}"
+    return f"T{r['track_id']}/P{r['person_id'] if r.get('person_id') is not None else '?'}"
 
 
 def hms(iso: str | None, tz: ZoneInfo) -> str:
@@ -121,7 +135,7 @@ class JsonlSource:
 class PipelineSource:
     """The real per-camera pipeline; builds each batch like record.py."""
 
-    def __init__(self, cfg, cam_ids, fps, interval, tz):
+    def __init__(self, cfg, cam_ids, fps, interval, tz, id_type="pid"):
         from fractions import Fraction
 
         from person_pipeline import CameraStream, PersonDetector, ReIDExtractor
@@ -141,7 +155,8 @@ class PipelineSource:
         self.streams = [CameraStream(c, cfg, reid, None, g) for c, g in zip(cams, make_galleries(cfg.gallery, cam_ids))]
         self.clock = TickClock(Fraction(interval) / Fraction(fps).limit_denominator(1000))
         self.k = 0
-        self.live = {}  # camera -> [(person_id | None, bbox)] of the current frame
+        self.id_type = id_type
+        self.live = {}  # camera -> [(record-like ids, bbox)] of the current frame
 
     def frame(self, imgs, ts):
         n = self.clock.due(max(ts))
@@ -150,16 +165,25 @@ class PipelineSource:
         for cid, s, img, dets, t in zip(self.cam_ids, self.streams, imgs, dets_list, ts):
             r = s.process(self.FramePacket(img, self.k, time.monotonic()), dets, 0.0, now=t.timestamp(),
                           tick=n is not None)
-            self.live[cid] = [(r.person_ids[i], [float(v) for v in dets.xyxy[i]])
+            self.live[cid] = [(self._ids(int(tid), r.person_ids[i]), [float(v) for v in dets.xyxy[i]])
                               for i, tid in enumerate(r.track_ids) if tid >= 0]
             if n is not None:
-                records += self.records_of(r, cid, t, self.tz)
+                recs = self.records_of(r, cid, t, self.tz, id_type=self.id_type)
+                for rec in recs:  # as GalleryServiceClient.add: the service rejects person_id null
+                    if rec.get("person_id", 0) is None:
+                        del rec["person_id"]
+                records += recs
         self.k += 1
         if n is None:
             return []
         line = json.dumps({"tick_ts": self.iso_time(self.clock.time_of(n), self.tz), "records": records},
                           separators=(",", ":"))
         return [(line, json.loads(line))]
+
+    def _ids(self, tid: int, pid) -> dict:
+        if self.id_type == "pid":
+            return {"person_id": pid}
+        return {"track_id": tid, "person_id": pid}
 
 
 def render(frames, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts):
@@ -168,12 +192,13 @@ def render(frames, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts)
     for idx, (cid, img) in enumerate(zip(cam_ids, frames)):
         y0 = idx * (HEAD_H + VID_H + 20)
         vis = cv2.resize(img, (LEFT_W, VID_H), interpolation=cv2.INTER_AREA)
-        for pid, (x1, y1, x2, y2) in boxes.get(cid, []):
-            g = gid_of.get((cid, pid)) if pid is not None else None
+        for ids, (x1, y1, x2, y2) in boxes.get(cid, []):
+            key = unit_key(ids)
+            g = gid_of.get((cid, key)) if key is not None else None
             col = gcolor(g)
             p1, p2 = (int(x1 * s), int(y1 * s)), (int(x2 * s), int(y2 * s))
             cv2.rectangle(vis, p1, p2, col, 2)
-            lab = f"P{pid}>" + (f"G{g:03d}" if g is not None else "?") if pid is not None else "?"
+            lab = f"G{g:03d}" if g is not None else "?"
             (tw, th), _ = cv2.getTextSize(lab, FONT, 0.45, 1)
             ly = p1[1] - 4 if p1[1] - th - 6 > 0 else p2[1] + th + 4
             cv2.rectangle(vis, (p1[0], ly - th - 3), (p1[0] + tw + 4, ly + 3), col, -1)
@@ -186,14 +211,15 @@ def render(frames, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts)
     # ---- right panel ----
     x0 = LEFT_W
     cv2.rectangle(canvas, (x0, 0), (W, H), PANEL, -1)
-    text(canvas, "Shared gallery (PostgreSQL)", x0 + 20, 40, 0.9, WHITE, 2)
+    text(canvas, info["title"], x0 + 20, 40, 0.9, WHITE, 2)
     text(canvas, f"source: {info['source']}   last tick {hms(info['tick'], tz)}   batches sent {info['sent']}   "
                  f"records {info['records']}   POST {info['post_ms']:.0f} ms", x0 + 20, 72, 0.5, GRAY)
     text(canvas, f"global persons {stats.get('global_persons', 0)}   local persons mapped "
                  f"{stats.get('local_persons_mapped', 0)}   cross-camera {stats.get('cross_camera_global_persons', 0)}"
                  f"   embeddings stored {stats.get('embeddings', 0)}", x0 + 20, 98, 0.5, GRAY)
 
-    cols = [("global_person_id", 20), (f"{cam_ids[0]} person_id", 230), (f"{cam_ids[1]} person_id", 430),
+    unit = "track/person" if any("track_id" in m for m in mapping) else "person_id"
+    cols = [("global_person_id", 20), (f"{cam_ids[0]} {unit}", 230), (f"{cam_ids[1]} {unit}", 430),
             ("bank", 630), ("last seen", 710)]
     y = 140
     for name, dx in cols:
@@ -207,7 +233,8 @@ def render(frames, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts)
     max_rows = (820 - y) // row_h
     for g in sorted(by_g, key=lambda g: max(m["last_seen_ts"] for m in by_g[g]), reverse=True)[:max_rows]:
         rows = by_g[g]
-        per_cam = {c: ", ".join(f"P{m['person_id']}" for m in rows if m["camera_id"] == c) for c in cam_ids}
+        per_cam = {c: ", ".join(unit_label(m) for m in rows if m["camera_id"] == c) for c in cam_ids}
+        per_cam = {c: v if len(v) <= 22 else v[:20] + ".." for c, v in per_cam.items()}
         cross = sum(1 for c in cam_ids if per_cam[c]) > 1
         if cross:
             cv2.rectangle(canvas, (x0 + 12, y - 21), (W - 12, y + 8), CROSS_BG, -1)
@@ -236,6 +263,10 @@ def main() -> int:
     ap.add_argument("--config", default=str(ROOT / "integrate" / "config.yaml"), help="--source pipeline only")
     ap.add_argument("--timezone", default=SITE_TIMEZONE, help="time zone of the video file names and batches")
     ap.add_argument("--interval", type=int, default=5, help="--source pipeline: frames between batches")
+    ap.add_argument("--id-type", choices=["pid", "both"], default="pid",
+                    help="--source pipeline: pid = Henry's shared_gallery service; both = track_id + person_id, "
+                         "what main.py --gallery shared sends to the reid-heatmap service")
+    ap.add_argument("--title", default="Shared gallery (PostgreSQL)", help="right panel heading")
     ap.add_argument("--speed", type=float, default=1.0, help="1 = real time, 0 = as fast as possible")
     ap.add_argument("--keep", action="store_true", help="do not reset the shared gallery first")
     ap.add_argument("--save", help="also write the GUI to this mp4")
@@ -271,7 +302,7 @@ def main() -> int:
     else:
         from person_pipeline import load_config  # the full pipeline environment (integrate/), only for this source
 
-        src = PipelineSource(load_config(a.config), cam_ids, fps, a.interval, tz)
+        src = PipelineSource(load_config(a.config), cam_ids, fps, a.interval, tz, a.id_type)
 
     client = GalleryClient(a.service)
     client.health()
@@ -286,7 +317,7 @@ def main() -> int:
         cv2.namedWindow("shared gallery simulation", cv2.WINDOW_NORMAL)
         cv2.resizeWindow("shared gallery simulation", W * 3 // 4, H * 3 // 4)
 
-    info = {"source": a.source, "tick": None, "sent": 0, "records": 0, "post_ms": 0.0, "frame": 0}
+    info = {"title": a.title, "source": a.source + ("" if a.id_type == "pid" else f" ({a.id_type})"), "tick": None, "sent": 0, "records": 0, "post_ms": 0.0, "frame": 0}
     boxes, gid_of, mapping, stats = {}, {}, [], {}
     events = deque(maxlen=7)
     totals = defaultdict(int)
@@ -310,20 +341,20 @@ def main() -> int:
                     totals[asg["status"]] += 1
                     if asg["status"] == "new":
                         g = asg["global_person_id"]
-                        events.appendleft((f"{hms(batch['tick_ts'], tz)}  {asg['camera_id']} P{asg['person_id']} "
+                        events.appendleft((f"{hms(batch['tick_ts'], tz)}  {asg['camera_id']} {unit_label(asg)} "
                                            f"-> G{g:03d}  new (provisional)", gcolor(g)))
                 for mg in res["merges"]:
                     totals["merges"] += 1
                     how = "cross-camera merge" if mg["cross_camera"] else "same-camera merge"
                     events.appendleft((f"{hms(batch['tick_ts'], tz)}  G{mg['from']:03d} -> G{mg['into']:03d}  {how} "
-                                       f"(mean cos {mg['similarity']:.2f})", (120, 255, 120)))
+                                       f"(score {mg["similarity"]:.2f})", (120, 255, 120)))
                 m = client.mapping()
                 mapping, stats = m["mapping"], m["stats"]
-                gid_of = {(r["camera_id"], r["person_id"]): r["global_person_id"] for r in mapping}
+                gid_of = {(r["camera_id"], unit_key(r)): r["global_person_id"] for r in mapping}
                 if src.live is None:  # jsonl: boxes of the last batch
                     boxes = defaultdict(list)
                     for r in batch["records"]:
-                        boxes[r["camera_id"]].append((r["person_id"], r["bbox"]))
+                        boxes[r["camera_id"]].append((r, r["bbox"]))
             if src.live is not None:
                 boxes = src.live
             info["frame"] = k
@@ -359,7 +390,7 @@ def main() -> int:
     print(f"[sim] gallery: {stats}")
     by_g = defaultdict(list)
     for m in mapping:
-        by_g[m["global_person_id"]].append(f"{m['camera_id']}/P{m['person_id']}")
+        by_g[m["global_person_id"]].append(f"{m['camera_id']}/{unit_label(m)}")
     for g, members in sorted(by_g.items()):
         cams = {x.split('/')[0] for x in members}
         print(f"  G{g:03d}: {', '.join(members)}" + ("   <- both cameras" if len(cams) > 1 else ""))
