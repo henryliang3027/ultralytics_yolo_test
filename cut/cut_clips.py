@@ -23,8 +23,8 @@ RECORDINGS = Path(
     "cupola360-factory-web-amd64_2.2609.3/cupola360-factory-web-amd64/recordings"
 )
 CAMERAS = {
-    "51_203": RECORDINGS / "fa57a71f-d37d-4fbd-a268-6a04e9ff852d",
-    "51_205": RECORDINGS / "76bb2c48-21cb-429a-999e-5afa2e4d9672",
+    "51_203": RECORDINGS / "rtmp_203",
+    "51_205": RECORDINGS / "rtmp_205",
 }
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 NAME_FMT = "%Y-%m-%d_%H-%M-%S-%f"
