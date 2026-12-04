@@ -115,3 +115,80 @@ cd /home/ubuntu/Documents/Github/ultralytics_yolo_test/shared_gallery
 | `--keep` | 不先清空 shared gallery，接著上一次的 ID |
 
 固定帶的設定：`--source pipeline --id-type both`。
+
+<br>
+<br>
+
+## 即時 pipeline（`integrate/main.py`）
+
+YOLO → tracker（`config.yaml` 的 `tracker.tracker_type`，目前 `bytetrack`）→ Re-ID → gallery，兩台攝影機畫在同一個視窗，排版和 `simulate.sh` 一樣（1920x1080：左邊 camera 51_203 在上、51_205 在下）。
+
+```bash
+cd /home/ubuntu/Documents/Github/ultralytics_yolo_test/integrate
+```
+
+### 1. 跑 live stream 或 video clip
+
+**不加 `--source` 就是 live stream**：讀 `config.yaml` 的 `cameras[].url`（`rtmp://192.168.51.135:1935/rtmp_203`、`rtmp_205`）。
+
+```bash
+# live stream（不加 --source）
+../pvenv/bin/python main.py --gallery per_camera
+
+# video clip：--source 依序換掉 cam1、cam2 的 url（第一個 = 51_203、第二個 = 51_205）
+../pvenv/bin/python main.py \
+    --source ../cut/output/51_203_20261126_104149_104223.mp4 ../cut/output/51_205_20261126_104149_104223.mp4 \
+    --gallery per_camera
+```
+
+- 影片檔名是 `51_203_<日期>_<開始>_<結束>.mp4` 時，camera_id 和畫面上的時間從檔名來。
+- 影片跑完自動結束；視窗按 `q` 結束。
+- 測試影片時通常加 `--no-cupola`，不把框推到 Cupola。
+
+### 2. gallery 模式（`--gallery`）
+
+不加時看 `config.yaml` 的 `gallery.mode`（目前 `per_camera`）。
+
+| | `--gallery per_camera` | `--gallery shared` |
+|---|---|---|
+| 框上方的 ID | `ID n`：每台自己的 person_id（tracker + 本專案 Re-ID gallery），還沒認出時 `T<track_id> ?` | `G001`…：reid-heatmap service 給的 global_id，還沒拿到時 `?` |
+| 畫面 | 只有兩台攝影機（960x1080） | 兩台攝影機 + 右邊 global_id 對照表 + assignment log（1920x1080） |
+| 需要 | 無 | reid-heatmap service（見上一節，`docker compose up -d service`） |
+
+```bash
+# shared：global ID 由 reid-heatmap service 給（config.yaml gallery.service_url = http://192.168.51.135:8765，就是本機）
+../pvenv/bin/python main.py --gallery shared --no-cupola \
+    --source ../cut/output/51_203_20261126_104149_104223.mp4 ../cut/output/51_205_20261126_104149_104223.mp4
+
+# 換別的 service，或不用 service（in-process shared gallery）
+../pvenv/bin/python main.py --gallery shared --gallery-service http://127.0.0.1:8766
+../pvenv/bin/python main.py --gallery shared --gallery-service none
+```
+
+注意：`gallery.service_reset: true`，每次啟動都會 `POST /reset` 清掉 service 裡的 ID；Genio 板子若同時連同一個 service 也會被清掉。
+
+### 3. 框的畫法（`--box-type`）
+
+不加時看 `config.yaml` 的 `display.box_type`（目前 `combined`）。兩種都是 ID 在框上方、YOLO confidence 在框下方。
+
+| | `--box-type combined` | `--box-type separated` |
+|---|---|---|
+| track 框 | 顏色跟著 ID 變 | 統一紅色，ID 標籤紅底白字 |
+| detection 框 | 和 track 框同一個（confidence 標籤同色） | 統一綠色細框，confidence 標籤綠底 |
+| 沒被 track 到的 detection | 不畫 | 畫綠框 + confidence |
+
+```bash
+../pvenv/bin/python main.py --gallery per_camera --box-type separated \
+    --source ../cut/output/51_203_20261126_104149_104223.mp4 ../cut/output/51_205_20261126_104149_104223.mp4
+```
+
+### 4. 其他常用參數
+
+| 參數 | 意思 |
+|---|---|
+| `--no-show` | 不開視窗（沒有 DISPLAY 時會自動關） |
+| `--save DIR` | 存畫面：`DIR/per_camera_gallery.mp4` 或 `DIR/shared_gallery.mp4`（不加時看 `display.save_path`，目前 `../results/videos`） |
+| `--no-cupola` | 不推框到 Cupola |
+| `--layout landscape\|portrait\|cameras` | 1920x1080（預設）/ 1200x1920（Genio 720 直立螢幕）/ 舊的一台一個視窗 |
+
+每台標題列右邊顯示 `fps`（1 / 平均 latency）和 `throughput`（實際每秒處理完幾張，上限是 input fps；處理不完的 frame 會被丟掉）。
