@@ -60,6 +60,12 @@ def parse_args():
         help="with --use_tracker: also write <output>_track.txt per camera, MOTChallenge lines "
         "(frame from 1, track id, detection box) for groundtruth/eval_idf1.py",
     )
+    p.add_argument(
+        "--save_dets",
+        action="store_true",
+        help="also write <output>_dets.txt per camera: every detection (also untracked ones), "
+        "frame from 1, track id (-1 if none or no tracker), box, conf",
+    )
     p.add_argument("--weights", help="override detector.weights (path relative to the current folder)")
     p.add_argument("--conf", type=float, help="override detector.conf")
     p.add_argument("--imgsz", type=int, help="override detector.imgsz")
@@ -143,6 +149,11 @@ def main():
         for o in outs:
             o.parent.mkdir(parents=True, exist_ok=True)
         mot_files = [open(o.with_name(o.stem.removesuffix("_detection") + "_track.txt"), "w") for o in outs]
+    det_files = None
+    if args.save_dets:
+        for o in outs:
+            o.parent.mkdir(parents=True, exist_ok=True)
+        det_files = [open(o.with_name(o.stem.removesuffix("_detection") + "_dets.txt"), "w") for o in outs]
     if trackers:
         print(f"[detect] {cfg.tracker}")
 
@@ -189,6 +200,11 @@ def main():
                                 mot_files[i].write(f"{frame_idx[i] + 1},{tid},{x1:.2f},{y1:.2f},{x2 - x1:.2f},"
                                                    f"{y2 - y1:.2f},{c:.3f},-1,-1,-1\n")
                     status += f"  tracks {len(tracks)}  track {(time.perf_counter() - t) * 1000:.0f} ms"
+                if det_files:
+                    tids = ids if trackers else [-1] * len(dets)
+                    for (x1, y1, x2, y2), c, tid in zip(dets.xyxy, dets.conf, tids):
+                        det_files[i].write(f"{frame_idx[i] + 1},{int(tid)},{x1:.2f},{y1:.2f},{x2 - x1:.2f},"
+                                           f"{y2 - y1:.2f},{c:.3f}\n")
                 vis = draw(frame, dets, status, tracks)
                 if writers[i] is None:
                     h, w = vis.shape[:2]
@@ -222,6 +238,9 @@ def main():
         for f in mot_files or []:
             f.close()
             print(f"[detect] MOT track file -> {f.name}")
+        for f in det_files or []:
+            f.close()
+            print(f"[detect] detections file -> {f.name}")
         if args.show:
             cv2.destroyAllWindows()
 

@@ -19,7 +19,16 @@ import argparse
 from collections import defaultdict
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
+
+try:
+    from scipy.optimize import linear_sum_assignment
+except ImportError:  # MediaTek Genio board: no SciPy, but lap (a tracker dependency) is installed
+    import lap
+
+    def linear_sum_assignment(cost: np.ndarray):
+        _, x, _ = lap.lapjv(np.asarray(cost, float), extend_cost=True)
+        rows = np.flatnonzero(x >= 0)
+        return rows, x[rows]
 
 
 def load(path: str) -> list[tuple]:

@@ -4,6 +4,8 @@ every tick, and show the (camera_id, person_id) -> global_person_id mapping it k
     left top    : camera 1 video (boxes labelled G<global_person_id>, ? until the service assigns one)
     left bottom : camera 2 video
     right       : the shared gallery's mapping table + the latest assignments
+    --layout portrait (1200x1920, the MediaTek Genio 720's DSI panel): camera 1, camera 2, then the gallery panel,
+    stacked top to bottom
 
 Sources of the batches:
   --source jsonl     replay results/track_updates/.../track_updates.jsonl (already exported); boxes on screen are
@@ -19,6 +21,7 @@ Sources of the batches:
     python simulate.py --source pipeline --dump sent.jsonl
     python simulate.py --no-show --speed 0 --save ../results/shared_gallery_sim/replay.mp4   # headless, fast
     python simulate.py --source pipeline --id-type both --no-show --speed 0 --save out.mp4  # reid-heatmap service
+    python simulate.py --layout portrait                  # 1200x1920 portrait screen
 Keys: q quit, space pause.
 """
 
@@ -37,9 +40,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "integrate"))
 
 import cv2  # noqa: E402
-import numpy as np  # noqa: E402
 import requests  # noqa: E402
 
+from person_pipeline.gallery_ui import LAYOUTS, gcolor, hms, render, unit_key, unit_label  # noqa: E402  (cv2 only)
 from person_pipeline.track_update_contract import SITE_TIMEZONE, parse_video_name  # noqa: E402  (stdlib only)
 
 VIDEOS = ROOT / "videos"
@@ -47,43 +50,7 @@ DEFAULT_TOP = VIDEOS / "51_203_20261111_153342_153431.mp4"
 DEFAULT_BOTTOM = VIDEOS / "51_205_20261111_153342_153431.mp4"
 DEFAULT_UPDATES = ROOT / "results" / "track_updates" / "20261111_153342_153431" / "track_updates.jsonl"
 
-W, H = 1920, 1080
-LEFT_W = 960
-VID_H = 480
-HEAD_H = 40
-FONT = cv2.FONT_HERSHEY_SIMPLEX
-WHITE, GRAY, DIM, BG, PANEL = (255, 255, 255), (150, 150, 150), (110, 110, 110), (24, 24, 24), (38, 38, 38)
-CROSS_BG = (40, 70, 40)
 EARLY_MS = 1  # frame times are rounded to microseconds: a tick reached within 1 ms counts
-
-
-def gcolor(g: int | None) -> tuple:
-    if g is None:
-        return GRAY
-    rng = np.random.default_rng(g * 7919 + 3)
-    return tuple(int(c) for c in rng.integers(90, 256, 3))
-
-
-def text(img, s, x, y, scale=0.55, col=WHITE, thick=1):
-    cv2.putText(img, s, (x, y), FONT, scale, col, thick, cv2.LINE_AA)
-
-
-def unit_key(r: dict):
-    """What the service keys a record / mapping row by: track_id when present, else person_id."""
-    return r["track_id"] if "track_id" in r else r["person_id"]
-
-
-def unit_label(r: dict) -> str:
-    if "track_id" not in r:
-        return f"P{r['person_id']}"
-    return f"T{r['track_id']}/P{r['person_id'] if r.get('person_id') is not None else '?'}"
-
-
-def hms(iso: str | None, tz: ZoneInfo) -> str:
-    if not iso:
-        return "-"
-    t = datetime.fromisoformat(iso).astimezone(tz)
-    return f"{t:%H:%M:%S}.{t.microsecond // 100000}"
 
 
 class GalleryClient:
@@ -165,7 +132,8 @@ class PipelineSource:
         for cid, s, img, dets, t in zip(self.cam_ids, self.streams, imgs, dets_list, ts):
             r = s.process(self.FramePacket(img, self.k, time.monotonic()), dets, 0.0, now=t.timestamp(),
                           tick=n is not None)
-            self.live[cid] = [(self._ids(int(tid), r.person_ids[i]), [float(v) for v in dets.xyxy[i]])
+            self.live[cid] = [({**self._ids(int(tid), r.person_ids[i]), "conf": float(dets.conf[i])},
+                               [float(v) for v in dets.xyxy[i]])
                               for i, tid in enumerate(r.track_ids) if tid >= 0]
             if n is not None:
                 recs = self.records_of(r, cid, t, self.tz, id_type=self.id_type)
@@ -186,71 +154,6 @@ class PipelineSource:
         return {"track_id": tid, "person_id": pid}
 
 
-def render(frames, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts):
-    canvas = np.full((H, W, 3), BG, np.uint8)
-    s = LEFT_W / frames[0].shape[1]
-    for idx, (cid, img) in enumerate(zip(cam_ids, frames)):
-        y0 = idx * (HEAD_H + VID_H + 20)
-        vis = cv2.resize(img, (LEFT_W, VID_H), interpolation=cv2.INTER_AREA)
-        for ids, (x1, y1, x2, y2) in boxes.get(cid, []):
-            key = unit_key(ids)
-            g = gid_of.get((cid, key)) if key is not None else None
-            col = gcolor(g)
-            p1, p2 = (int(x1 * s), int(y1 * s)), (int(x2 * s), int(y2 * s))
-            cv2.rectangle(vis, p1, p2, col, 2)
-            lab = f"G{g:03d}" if g is not None else "?"
-            (tw, th), _ = cv2.getTextSize(lab, FONT, 0.45, 1)
-            ly = p1[1] - 4 if p1[1] - th - 6 > 0 else p2[1] + th + 4
-            cv2.rectangle(vis, (p1[0], ly - th - 3), (p1[0] + tw + 4, ly + 3), col, -1)
-            text(vis, lab, p1[0] + 2, ly, 0.45, (0, 0, 0))
-        canvas[y0 + HEAD_H:y0 + HEAD_H + VID_H, :LEFT_W] = vis
-        t = ts[idx].astimezone(tz)
-        text(canvas, f"camera {cid}", 12, y0 + 28, 0.75, WHITE, 2)
-        text(canvas, f"{t:%Y-%m-%d %H:%M:%S}.{t.microsecond // 1000:03d}  frame {info['frame']}", 300, y0 + 28, 0.6, GRAY)
-
-    # ---- right panel ----
-    x0 = LEFT_W
-    cv2.rectangle(canvas, (x0, 0), (W, H), PANEL, -1)
-    text(canvas, info["title"], x0 + 20, 40, 0.9, WHITE, 2)
-    text(canvas, f"source: {info['source']}   last tick {hms(info['tick'], tz)}   batches sent {info['sent']}   "
-                 f"records {info['records']}   POST {info['post_ms']:.0f} ms", x0 + 20, 72, 0.5, GRAY)
-    text(canvas, f"global persons {stats.get('global_persons', 0)}   local persons mapped "
-                 f"{stats.get('local_persons_mapped', 0)}   cross-camera {stats.get('cross_camera_global_persons', 0)}"
-                 f"   embeddings stored {stats.get('embeddings', 0)}", x0 + 20, 98, 0.5, GRAY)
-
-    unit = "track/person" if any("track_id" in m for m in mapping) else "person_id"
-    cols = [("global_person_id", 20), (f"{cam_ids[0]} {unit}", 230), (f"{cam_ids[1]} {unit}", 430),
-            ("bank", 630), ("last seen", 710)]
-    y = 140
-    for name, dx in cols:
-        text(canvas, name, x0 + dx, y, 0.55, WHITE, 1)
-    cv2.line(canvas, (x0 + 15, y + 10), (W - 15, y + 10), DIM, 1)
-    by_g = defaultdict(list)
-    for m in mapping:
-        by_g[m["global_person_id"]].append(m)
-    y += 40
-    row_h = 30
-    max_rows = (820 - y) // row_h
-    for g in sorted(by_g, key=lambda g: max(m["last_seen_ts"] for m in by_g[g]), reverse=True)[:max_rows]:
-        rows = by_g[g]
-        per_cam = {c: ", ".join(unit_label(m) for m in rows if m["camera_id"] == c) for c in cam_ids}
-        per_cam = {c: v if len(v) <= 22 else v[:20] + ".." for c, v in per_cam.items()}
-        cross = sum(1 for c in cam_ids if per_cam[c]) > 1
-        if cross:
-            cv2.rectangle(canvas, (x0 + 12, y - 21), (W - 12, y + 8), CROSS_BG, -1)
-        cv2.rectangle(canvas, (x0 + 20, y - 15), (x0 + 36, y + 1), gcolor(g), -1)
-        text(canvas, f"G{g:03d}", x0 + 46, y, 0.6, WHITE, 2 if cross else 1)
-        for c, (_, dx) in zip(cam_ids, cols[1:3]):
-            text(canvas, per_cam[c] or "-", x0 + dx, y, 0.6, WHITE if per_cam[c] else DIM)
-        text(canvas, str(rows[0]["bank_size"]), x0 + 630, y, 0.55, GRAY)
-        text(canvas, hms(max(m["last_seen_ts"] for m in rows), tz), x0 + 710, y, 0.55, GRAY)
-        y += row_h
-    text(canvas, "green row = same person on both cameras;  sorted by last seen", x0 + 20, 830, 0.45, DIM)
-
-    text(canvas, "Assignments (latest first)", x0 + 20, 870, 0.6, WHITE, 1)
-    for i, (line, col) in enumerate(events):
-        text(canvas, line, x0 + 20, 900 + i * 24, 0.5, col)
-    return canvas
 
 
 def main() -> int:
@@ -272,7 +175,11 @@ def main() -> int:
     ap.add_argument("--save", help="also write the GUI to this mp4")
     ap.add_argument("--dump", help="write every batch sent to this jsonl")
     ap.add_argument("--no-show", action="store_true")
+    ap.add_argument("--layout", choices=sorted(LAYOUTS), default="landscape",
+                    help="landscape 1920x1080 (gallery on the right) | portrait 1200x1920 (gallery at the bottom, "
+                         "for the Genio 720's portrait panel)")
     a = ap.parse_args()
+    lay = LAYOUTS[a.layout]
 
     tz = ZoneInfo(a.timezone)
     paths = [Path(a.top).resolve(), Path(a.bottom).resolve()]
@@ -312,10 +219,12 @@ def main() -> int:
     writer = None
     if a.save:
         Path(a.save).parent.mkdir(parents=True, exist_ok=True)
-        writer = cv2.VideoWriter(a.save, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+        writer = cv2.VideoWriter(a.save, cv2.VideoWriter_fourcc(*"mp4v"), fps, (lay.w, lay.h))
     if not a.no_show:
         cv2.namedWindow("shared gallery simulation", cv2.WINDOW_NORMAL)
-        cv2.resizeWindow("shared gallery simulation", W * 3 // 4, H * 3 // 4)
+        # portrait is sized for the 1200x1920 panel itself, landscape for a desktop monitor
+        scale = 1 if a.layout == "portrait" else 0.75
+        cv2.resizeWindow("shared gallery simulation", int(lay.w * scale), int(lay.h * scale))
 
     info = {"title": a.title, "source": a.source + ("" if a.id_type == "pid" else f" ({a.id_type})"), "tick": None, "sent": 0, "records": 0, "post_ms": 0.0, "frame": 0}
     boxes, gid_of, mapping, stats = {}, {}, [], {}
@@ -358,7 +267,7 @@ def main() -> int:
             if src.live is not None:
                 boxes = src.live
             info["frame"] = k
-            canvas = render(imgs, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts)
+            canvas = render(imgs, cam_ids, boxes, gid_of, mapping, stats, info, events, tz, ts, lay)
             if writer:
                 writer.write(canvas)
             if not a.no_show:
