@@ -7,3 +7,7 @@ cut/output/*
 datasets/*
 yolo26[mlx].pt
 groundtruth/51_20*
+yolov8s.pt
+weights/
+groundtruth/_build_rtmp/
+groundtruth/_map_cache/
